@@ -4,12 +4,13 @@ import bcrypt from "bcryptjs";
 import cloudinary from "../lib/cloudinary.js";
 import { validateBase64Image } from "../lib/imageValidation.js";
 import {
+  MAX_RESET_OTP_ATTEMPTS,
   RESET_COOLDOWN_MS,
-  RESET_TOKEN_TTL_MS,
-  buildResetPasswordUrl,
-  createResetTokenPair,
-  hashResetToken,
+  RESET_OTP_TTL_MS,
+  createResetOtpPair,
+  hashResetOtp,
 } from "../lib/resetPassword.js";
+import { sendPasswordResetOtpEmail } from "../lib/email.js";
 import { io } from "../lib/socket.js";
 
 
@@ -154,15 +155,41 @@ export const checkAuth = (req, res) => {
 };
 
 const FORGOT_PASSWORD_GENERIC_MESSAGE =
-  "If an account exists for that email, a reset link has been sent.";
+  "If an account exists for that email, a verification OTP has been sent.";
 const EMAIL_REGEX = /^\S+@\S+\.\S+$/;
-const HEX_TOKEN_REGEX = /^[0-9a-fA-F]{64}$/;
+const OTP_REGEX = /^\d{6}$/;
+
+const recordFailedOtpAttempt = async (normalizedEmail) => {
+  const failedUser = await User.findOneAndUpdate(
+    {
+      email: normalizedEmail,
+      resetPasswordTokenHash: { $exists: true },
+      resetPasswordExpiresAt: { $gt: new Date() },
+    },
+    { $inc: { resetPasswordOtpAttempts: 1 } },
+    { new: true }
+  ).select("+resetPasswordOtpAttempts");
+
+  if (failedUser && failedUser.resetPasswordOtpAttempts >= MAX_RESET_OTP_ATTEMPTS) {
+    await User.updateOne(
+      { _id: failedUser._id, resetPasswordOtpAttempts: { $gte: MAX_RESET_OTP_ATTEMPTS } },
+      {
+        $unset: {
+          resetPasswordTokenHash: 1,
+          resetPasswordExpiresAt: 1,
+          resetPasswordRequestedAt: 1,
+          resetPasswordOtpAttempts: 1,
+        },
+      }
+    );
+  }
+};
 
 /**
- * Factory for forgotPassword so Stage 2 / tests can inject an isolated email dispatcher.
+ * Factory for forgotPassword so tests can inject a mock email sender without calling Resend.
  */
 export const createForgotPasswordHandler =
-  (sendResetEmail = null) =>
+  (sendOtpEmail = sendPasswordResetOtpEmail) =>
   async (req, res) => {
     const { email } = req.body;
     try {
@@ -175,9 +202,9 @@ export const createForgotPasswordHandler =
         return res.status(400).json({ message: "Valid email is required" });
       }
 
-      const { rawToken, tokenHash } = createResetTokenPair();
+      const { otp, otpHash } = createResetOtpPair(normalizedEmail);
       const now = new Date();
-      const expiresAt = new Date(now.getTime() + RESET_TOKEN_TTL_MS);
+      const expiresAt = new Date(now.getTime() + RESET_OTP_TTL_MS);
       const cooldownCutoff = new Date(now.getTime() - RESET_COOLDOWN_MS);
 
       const updatedUser = await User.findOneAndUpdate(
@@ -191,9 +218,10 @@ export const createForgotPasswordHandler =
         },
         {
           $set: {
-            resetPasswordTokenHash: tokenHash,
+            resetPasswordTokenHash: otpHash,
             resetPasswordExpiresAt: expiresAt,
             resetPasswordRequestedAt: now,
+            resetPasswordOtpAttempts: 0,
           },
         },
         { new: true }
@@ -201,24 +229,21 @@ export const createForgotPasswordHandler =
 
       if (updatedUser) {
         try {
-          const resetUrl = buildResetPasswordUrl(rawToken);
-          // Stage 2 will attach Resend email delivery here without logging rawToken or resetUrl
-          if (typeof sendResetEmail === "function") {
-            await sendResetEmail({
-              to: updatedUser.email,
-              resetUrl,
-              tokenHash,
-            });
-          }
+          await sendOtpEmail({
+            to: updatedUser.email,
+            otp,
+            idempotencyKey: `reset-otp-${otpHash}`,
+          });
         } catch (deliveryError) {
-          console.error("Failed to process password reset request:", deliveryError.message);
+          console.error("Failed to deliver password reset OTP:", deliveryError.message);
           await User.updateOne(
-            { _id: updatedUser._id, resetPasswordTokenHash: tokenHash },
+            { _id: updatedUser._id, resetPasswordTokenHash: otpHash },
             {
               $unset: {
                 resetPasswordTokenHash: 1,
                 resetPasswordExpiresAt: 1,
                 resetPasswordRequestedAt: 1,
+                resetPasswordOtpAttempts: 1,
               },
             }
           );
@@ -234,25 +259,65 @@ export const createForgotPasswordHandler =
 
 export const forgotPassword = createForgotPasswordHandler();
 
-export const resetPassword = async (req, res) => {
-  const { token, newPassword } = req.body;
+export const verifyResetOtp = async (req, res) => {
+  const { email, otp } = req.body;
   try {
-    if (typeof token !== "string" || !HEX_TOKEN_REGEX.test(token)) {
-      return res.status(400).json({ message: "Invalid or expired reset token" });
+    if (!email || typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ message: "Valid email is required" });
+    }
+
+    if (typeof otp !== "string" || !OTP_REGEX.test(otp.trim())) {
+      return res.status(400).json({ message: "Invalid or expired OTP" });
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const otpHash = hashResetOtp(normalizedEmail, otp.trim());
+
+    const matchingUser = await User.findOne({
+      email: normalizedEmail,
+      resetPasswordTokenHash: otpHash,
+      resetPasswordExpiresAt: { $gt: new Date() },
+      resetPasswordOtpAttempts: { $lt: MAX_RESET_OTP_ATTEMPTS },
+    });
+
+    if (!matchingUser) {
+      await recordFailedOtpAttempt(normalizedEmail);
+      return res.status(400).json({ message: "Invalid or expired OTP" });
+    }
+
+    return res.status(200).json({ message: "OTP verified successfully" });
+  } catch (error) {
+    console.error("Error in verifyResetOtp controller:", error.message);
+    return res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
+export const resetPassword = async (req, res) => {
+  const { email, otp, newPassword } = req.body;
+  try {
+    if (!email || typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ message: "Valid email is required" });
+    }
+
+    if (typeof otp !== "string" || !OTP_REGEX.test(otp.trim())) {
+      return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
     if (typeof newPassword !== "string" || newPassword.length < 6) {
       return res.status(400).json({ message: "Password must be at least 6 characters" });
     }
 
-    const tokenHash = hashResetToken(token.toLowerCase());
+    const normalizedEmail = email.trim().toLowerCase();
+    const otpHash = hashResetOtp(normalizedEmail, otp.trim());
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
     const updatedUser = await User.findOneAndUpdate(
       {
-        resetPasswordTokenHash: tokenHash,
+        email: normalizedEmail,
+        resetPasswordTokenHash: otpHash,
         resetPasswordExpiresAt: { $gt: new Date() },
+        resetPasswordOtpAttempts: { $lt: MAX_RESET_OTP_ATTEMPTS },
       },
       {
         $set: { password: hashedPassword },
@@ -261,13 +326,15 @@ export const resetPassword = async (req, res) => {
           resetPasswordTokenHash: 1,
           resetPasswordExpiresAt: 1,
           resetPasswordRequestedAt: 1,
+          resetPasswordOtpAttempts: 1,
         },
       },
       { new: true }
     );
 
     if (!updatedUser) {
-      return res.status(400).json({ message: "Invalid or expired reset token" });
+      await recordFailedOtpAttempt(normalizedEmail);
+      return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
     try {

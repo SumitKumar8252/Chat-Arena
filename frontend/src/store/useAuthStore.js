@@ -84,6 +84,21 @@ export const useAuthStore = create((set, get) => ({
     }
   },
 
+  requestPasswordResetOtp: async (email) => {
+    const res = await axiosInstance.post("/auth/forgot-password", { email });
+    return res.data;
+  },
+
+  verifyResetOtp: async (data) => {
+    const res = await axiosInstance.post("/auth/verify-reset-otp", data);
+    return res.data;
+  },
+
+  resetPassword: async (data) => {
+    const res = await axiosInstance.post("/auth/reset-password", data);
+    return res.data;
+  },
+
   connectSocket: () => {
     const { authUser } = get();
     if (!authUser || get().socket?.connected) return;

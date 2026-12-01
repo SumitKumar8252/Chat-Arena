@@ -1,35 +1,20 @@
 import crypto from "crypto";
 
-export const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
+export const RESET_OTP_TTL_MS = 15 * 60 * 1000;
 export const RESET_COOLDOWN_MS = 60 * 1000;
+export const MAX_RESET_OTP_ATTEMPTS = 5;
 
 /**
- * Generates a 32-byte CSPRNG hex token and its SHA-256 hash.
+ * Hashes a normalized email + 6-digit OTP using SHA-256 so stored hashes are account-bound.
  */
-export const createResetTokenPair = () => {
-  const rawToken = crypto.randomBytes(32).toString("hex");
-  const tokenHash = hashResetToken(rawToken);
-  return { rawToken, tokenHash };
-};
+export const hashResetOtp = (normalizedEmail, otp) =>
+  crypto.createHash("sha256").update(`${normalizedEmail}:${otp}`).digest("hex");
 
 /**
- * Hashes a raw reset token using SHA-256 for safe storage and lookup.
+ * Generates a cryptographically secure 6-digit numeric OTP and its SHA-256 hash.
  */
-export const hashResetToken = (rawToken) =>
-  crypto.createHash("sha256").update(rawToken).digest("hex");
-
-/**
- * Builds the password reset URL strictly from trusted CLIENT_URL configuration.
- */
-export const buildResetPasswordUrl = (rawToken) => {
-  const baseUrl =
-    process.env.CLIENT_URL?.trim() ||
-    (process.env.NODE_ENV !== "production" ? "http://localhost:5173" : "");
-
-  if (!baseUrl) {
-    throw new Error("CLIENT_URL is not configured");
-  }
-
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
-  return `${normalizedBase}/reset-password#token=${rawToken}`;
+export const createResetOtpPair = (normalizedEmail) => {
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  const otpHash = hashResetOtp(normalizedEmail, otp);
+  return { otp, otpHash };
 };

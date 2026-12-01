@@ -33,6 +33,11 @@ const userSchema = new mongoose.Schema(
       type: Date,
       select: false,
     },
+    resetPasswordOtpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
     tokenVersion: {
       type: Number,
       default: 0,

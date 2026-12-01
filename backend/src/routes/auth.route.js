@@ -7,6 +7,7 @@ import {
   resetPassword,
   signup,
   updateProfile,
+  verifyResetOtp,
 } from "../controllers/auth.controller.js";
 import { protectRoute } from "../middleware/auth.middleware.js";
 
@@ -17,6 +18,7 @@ router.post("/login", login);
 router.post("/logout", logout);
 // Rate-limiting middleware will be attached once Phase 7.2 deployment checks are verified
 router.post("/forgot-password", forgotPassword);
+router.post("/verify-reset-otp", verifyResetOtp);
 router.post("/reset-password", resetPassword);
 
 router.put("/update-profile", protectRoute, updateProfile);
