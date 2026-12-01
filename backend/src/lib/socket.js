@@ -2,6 +2,7 @@ import { Server } from "socket.io";
 import http from "http";
 import express from "express";
 import jwt from "jsonwebtoken";
+import User from "../models/user.model.js";
 
 const app = express();
 const server = http.createServer(app);
@@ -28,8 +29,8 @@ const parseCookies = (cookieHeader) => {
   );
 };
 
-// Authenticate socket connections using JWT
-io.use((socket, next) => {
+// Authenticate socket connections using JWT and verify tokenVersion against DB
+io.use(async (socket, next) => {
   const cookies = parseCookies(socket.request.headers.cookie);
   const token = cookies.jwt || socket.handshake.auth?.token;
 
@@ -37,12 +38,29 @@ io.use((socket, next) => {
     return next(new Error("Authentication error: No token provided"));
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    socket.userId = decoded.userId;
-    next();
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
   } catch (error) {
     return next(new Error("Authentication error: Invalid token"));
+  }
+
+  try {
+    const user = await User.findById(decoded.userId).select("+tokenVersion");
+    if (!user) {
+      return next(new Error("Authentication error: User not found"));
+    }
+
+    const jwtVersion = typeof decoded.tokenVersion === "number" ? decoded.tokenVersion : 0;
+    const dbVersion = typeof user.tokenVersion === "number" ? user.tokenVersion : 0;
+    if (jwtVersion !== dbVersion) {
+      return next(new Error("Authentication error: Token revoked"));
+    }
+
+    socket.userId = user._id.toString();
+    next();
+  } catch (error) {
+    return next(new Error("Authentication error: Unable to verify session"));
   }
 });
 
