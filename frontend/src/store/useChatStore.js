@@ -5,9 +5,29 @@ import { useAuthStore } from "./useAuthStore";
 
 let activeMessageRequestId = 0;
 
+const applyDeletedMessage = (messages, deletedMessage) => {
+  if (!deletedMessage?._id) return messages;
+  return messages.map((m) =>
+    m._id === deletedMessage._id
+      ? {
+          ...m,
+          ...deletedMessage,
+          text: "",
+          image: null,
+          isDeleted: true,
+        }
+      : m
+  );
+};
+
 const appendMessage = (messages, newMessage) => {
   if (!newMessage) return messages;
-  if (newMessage._id && messages.some((m) => m._id === newMessage._id)) {
+  const existing = newMessage._id && messages.find((m) => m._id === newMessage._id);
+  if (existing) {
+    // Never let a stale non-deleted payload restore a deleted message
+    if (newMessage.isDeleted && !existing.isDeleted) {
+      return applyDeletedMessage(messages, newMessage);
+    }
     return messages;
   }
   return [...messages, newMessage];
@@ -19,6 +39,7 @@ export const useChatStore = create((set, get) => ({
   selectedUser: null,
   isUsersLoading: false,
   isMessagesLoading: false,
+  deletingMessageIds: {},
 
   getUsers: async () => {
     set({ isUsersLoading: true });
@@ -68,6 +89,30 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
+  deleteMessage: async (messageId) => {
+    if (!messageId || get().deletingMessageIds[messageId]) return;
+
+    set((state) => ({
+      deletingMessageIds: { ...state.deletingMessageIds, [messageId]: true },
+    }));
+
+    try {
+      const res = await axiosInstance.patch(`/messages/${messageId}/delete`);
+      set((state) => ({
+        messages: applyDeletedMessage(state.messages, res.data),
+      }));
+      return res.data;
+    } catch (error) {
+      toast.error(error.response?.data?.message || "Failed to delete message");
+    } finally {
+      set((state) => {
+        const nextDeleting = { ...state.deletingMessageIds };
+        delete nextDeleting[messageId];
+        return { deletingMessageIds: nextDeleting };
+      });
+    }
+  },
+
   subscribeToMessages: () => {
     const { selectedUser } = get();
     if (!selectedUser) return;
@@ -75,8 +120,9 @@ export const useChatStore = create((set, get) => ({
     const socket = useAuthStore.getState().socket;
     if (!socket) return;
 
-    // Remove existing listener to prevent duplicate attachments
+    // Remove existing listeners to prevent duplicate attachments
     socket.off("newMessage");
+    socket.off("messageDeleted");
 
     socket.on("newMessage", (newMessage) => {
       const isMessageSentFromSelectedUser = newMessage.senderId === get().selectedUser?._id;
@@ -86,12 +132,28 @@ export const useChatStore = create((set, get) => ({
         messages: appendMessage(get().messages, newMessage),
       });
     });
+
+    socket.on("messageDeleted", (deletedMessage) => {
+      const selectedUserId = get().selectedUser?._id;
+      const myId = useAuthStore.getState().authUser?._id;
+      if (!selectedUserId || !myId || !deletedMessage) return;
+
+      const belongsToOpenChat =
+        (deletedMessage.senderId === selectedUserId && deletedMessage.receiverId === myId) ||
+        (deletedMessage.senderId === myId && deletedMessage.receiverId === selectedUserId);
+      if (!belongsToOpenChat) return;
+
+      set({
+        messages: applyDeletedMessage(get().messages, deletedMessage),
+      });
+    });
   },
 
   unsubscribeFromMessages: () => {
     const socket = useAuthStore.getState().socket;
     if (socket) {
       socket.off("newMessage");
+      socket.off("messageDeleted");
     }
   },
 

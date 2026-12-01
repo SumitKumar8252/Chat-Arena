@@ -1,6 +1,6 @@
 import { useChatStore } from "../store/useChatStore";
 import { useEffect, useRef, useState } from "react";
-import { Download, ImageOff, X } from "lucide-react";
+import { Download, ImageOff, Trash2, X } from "lucide-react";
 import toast from "react-hot-toast";
 
 import ChatHeader from "./ChatHeader";
@@ -17,13 +17,20 @@ const ChatContainer = () => {
     selectedUser,
     subscribeToMessages,
     unsubscribeFromMessages,
+    deleteMessage,
+    deletingMessageIds,
   } = useChatStore();
   const { authUser } = useAuthStore();
   const messageEndRef = useRef(null);
   const [previewImage, setPreviewImage] = useState(null);
+  const [previewMessageId, setPreviewMessageId] = useState(null);
   const [failedImages, setFailedImages] = useState({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
   useEffect(() => {
+    setConfirmDeleteId(null);
+    setPreviewImage(null);
+    setPreviewMessageId(null);
     getMessages(selectedUser._id);
 
     subscribeToMessages();
@@ -32,15 +39,25 @@ const ChatContainer = () => {
   }, [selectedUser._id, getMessages, subscribeToMessages, unsubscribeFromMessages]);
 
   useEffect(() => {
-    if (messageEndRef.current && messages) {
+    if (messageEndRef.current) {
       messageEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages]);
+  }, [messages.length]);
+
+  useEffect(() => {
+    if (!previewMessageId) return;
+    const previewed = messages.find((m) => m._id === previewMessageId);
+    if (!previewed || previewed.isDeleted) {
+      setPreviewImage(null);
+      setPreviewMessageId(null);
+    }
+  }, [messages, previewMessageId]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === "Escape") {
         setPreviewImage(null);
+        setPreviewMessageId(null);
       }
     };
     if (previewImage) {
@@ -110,31 +127,78 @@ const ChatContainer = () => {
                 />
               </div>
             </div>
-            <div className="chat-header mb-1">
+            <div className="chat-header mb-1 flex items-center gap-2">
               <time className="text-xs opacity-50 ml-1">
                 {formatMessageTime(message.createdAt)}
               </time>
-            </div>
-            <div className="chat-bubble flex flex-col">
-              {message.image && (
-                failedImages[message._id] ? (
-                  <div className="flex items-center gap-2 p-2.5 my-1 rounded-md bg-base-300/70 text-xs text-base-content/70 border border-base-300">
-                    <ImageOff className="size-4 shrink-0 text-error" />
-                    <span>Image failed to load</span>
-                  </div>
+              {message.senderId === authUser._id && !message.isDeleted && (
+                confirmDeleteId === message._id ? (
+                  <span className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteMessage(message._id);
+                        setConfirmDeleteId(null);
+                      }}
+                      disabled={Boolean(deletingMessageIds[message._id])}
+                      className="btn btn-error btn-xs text-[11px] h-5 min-h-0 px-1.5"
+                      aria-label="Confirm delete message"
+                    >
+                      {deletingMessageIds[message._id] ? "Deleting..." : "Delete"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      disabled={Boolean(deletingMessageIds[message._id])}
+                      className="btn btn-ghost btn-xs text-[11px] h-5 min-h-0 px-1.5"
+                      aria-label="Cancel delete message"
+                    >
+                      Cancel
+                    </button>
+                  </span>
                 ) : (
-                  <img
-                    src={message.image}
-                    alt="Attachment"
-                    className="sm:max-w-[200px] rounded-md mb-2 cursor-pointer hover:opacity-90 transition-opacity"
-                    onClick={() => setPreviewImage(message.image)}
-                    onError={() =>
-                      setFailedImages((prev) => ({ ...prev, [message._id]: true }))
-                    }
-                  />
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(message._id)}
+                    disabled={Boolean(deletingMessageIds[message._id])}
+                    className="btn btn-ghost btn-xs px-1 text-base-content/50 hover:text-error"
+                    aria-label="Delete message"
+                    title="Delete message"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
                 )
               )}
-              {message.text && <p>{message.text}</p>}
+            </div>
+            <div className="chat-bubble flex flex-col">
+              {message.isDeleted ? (
+                <p className="italic text-sm opacity-60">Message Deleted !!</p>
+              ) : (
+                <>
+                  {message.image && (
+                    failedImages[message._id] ? (
+                      <div className="flex items-center gap-2 p-2.5 my-1 rounded-md bg-base-300/70 text-xs text-base-content/70 border border-base-300">
+                        <ImageOff className="size-4 shrink-0 text-error" />
+                        <span>Image failed to load</span>
+                      </div>
+                    ) : (
+                      <img
+                        src={message.image}
+                        alt="Attachment"
+                        className="sm:max-w-[200px] rounded-md mb-2 cursor-pointer hover:opacity-90 transition-opacity"
+                        onClick={() => {
+                          setPreviewImage(message.image);
+                          setPreviewMessageId(message._id);
+                        }}
+                        onError={() =>
+                          setFailedImages((prev) => ({ ...prev, [message._id]: true }))
+                        }
+                      />
+                    )
+                  )}
+                  {message.text && <p>{message.text}</p>}
+                </>
+              )}
             </div>
           </div>
         ))}
@@ -146,7 +210,10 @@ const ChatContainer = () => {
       {previewImage && (
         <div
           className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 backdrop-blur-sm"
-          onClick={() => setPreviewImage(null)}
+          onClick={() => {
+            setPreviewImage(null);
+            setPreviewMessageId(null);
+          }}
         >
           <div
             className="relative max-w-[90vw] max-h-[85vh] flex flex-col items-center justify-center"
@@ -164,7 +231,10 @@ const ChatContainer = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setPreviewImage(null)}
+                onClick={() => {
+                  setPreviewImage(null);
+                  setPreviewMessageId(null);
+                }}
                 className="btn btn-circle btn-sm bg-base-300/90 hover:bg-base-200 border-none text-white shadow-md"
                 title="Close preview"
                 aria-label="Close preview"
@@ -179,6 +249,7 @@ const ChatContainer = () => {
               onError={() => {
                 toast.error("Failed to load image preview");
                 setPreviewImage(null);
+                setPreviewMessageId(null);
               }}
             />
           </div>
